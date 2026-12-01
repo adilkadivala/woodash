@@ -1,4 +1,4 @@
-# WooCommerce MCP Gateway on Kubernetes (Urumi Round 1)
+# WooCommerce MCP Gateway on Kubernetes
 
 WooCommerce hosting with a team MCP gateway. An admin registers MCP servers once in the dashboard. Every team member then reaches all of them through **one MCP endpoint** with their own API key, and through a chat agent in the dashboard. Everything runs in Kubernetes from **one Helm chart**; local (Kind) and VPS (k3s) differ only in values files.
 
