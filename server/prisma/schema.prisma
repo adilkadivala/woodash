@@ -1,0 +1,111 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  name         String
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  sessions      Session[]
+  stores        Store[]
+  conversations Conversation[]
+  activity      ActivityLog[]
+
+  @@map("users")
+}
+
+model Session {
+  id        String   @id // random 256-bit hex string
+  userId    String   @map("user_id") @db.Uuid
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+/// A shop the agent can operate: a Shopify store or a WooCommerce site.
+model Store {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  slug      String   @unique
+  name      String
+  platform  String // 'shopify' | 'woocommerce'
+  origin    String // 'created' (WooCommerce container we run) | 'connected' (existing store)
+  status    String   @default("ready") // 'creating' | 'ready' | 'failed'
+  lastError String?  @map("last_error")
+  /// Public storefront URL, e.g. https://acme.myshopify.com or http://localhost:8101
+  url       String
+  /// Base URL the server uses for API calls (differs from url when the server runs in Docker)
+  apiUrl    String   @map("api_url")
+  /// AES-GCM encrypted JSON credentials (Shopify token, or WordPress user + application password)
+  credentialsEnc Bytes?  @map("credentials_enc")
+  /// Host port of a created WooCommerce container
+  port      Int?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("stores")
+}
+
+model Conversation {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  title     String   @default("New chat")
+  /// Full Claude message history (content blocks, tool calls, tool results)
+  history   Json     @default("[]")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("conversations")
+}
+
+/// Display copy of the chat for the UI (user text, assistant text, tool cards).
+model Message {
+  id             String   @id @default(uuid()) @db.Uuid
+  conversationId String   @map("conversation_id") @db.Uuid
+  role           String // 'user' | 'assistant'
+  content        String?
+  toolCalls      Json?    @map("tool_calls")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+/// Every action the agent ran against a store.
+model ActivityLog {
+  id           Int      @id @default(autoincrement())
+  ts           DateTime @default(now())
+  userId       String?  @map("user_id") @db.Uuid
+  storeSlug    String?  @map("store_slug")
+  toolName     String   @map("tool_name")
+  durationMs   Int?     @map("duration_ms")
+  outcome      String // 'success' | 'error'
+  errorMessage String?  @map("error_message")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([ts(sort: Desc)])
+  @@index([userId, ts(sort: Desc)])
+  @@map("activity_log")
+}

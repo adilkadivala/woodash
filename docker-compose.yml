@@ -1,0 +1,62 @@
+# Shop Agent: one command runs the database, the agent API and the dashboard.
+#   ANTHROPIC_API_KEY=sk-ant-... docker compose up --build
+# Then open http://localhost:3000 and sign in with admin@shopagent.local / admin12345678.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: shopagent
+      POSTGRES_PASSWORD: shopagent
+      POSTGRES_DB: shopagent
+    ports:
+      - "5433:5432" # for running the server outside Docker (bun run dev)
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shopagent -d shopagent"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Root so the server can use the Docker socket to start WooCommerce shops.
+    user: root
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    env_file:
+      - path: ./server/.env
+        required: false
+    environment:
+      PORT: 4000
+      NODE_ENV: development
+      DATABASE_URL: postgresql://shopagent:shopagent@postgres:5432/shopagent
+      CORS_ORIGIN: http://localhost:3000
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Created shops publish a port on the host; the server reaches them through the host gateway.
+      SHOP_API_HOST: host.docker.internal
+      SHOP_PUBLIC_HOST: localhost
+    ports:
+      - "4000:4000"
+
+  web:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+    depends_on:
+      - server
+    environment:
+      SERVER_GATEWAY_URL: http://server:4000
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
