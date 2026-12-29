@@ -1,7 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod/v4';
 import * as stores from '../stores/service.js';
-import type { OrderSummary } from '../stores/types.js';
+import type { DesignAdapter, OrderSummary } from '../stores/types.js';
 
 /**
  * The agent's tools. Each has a Zod schema (validates model input) and a JSON
@@ -26,6 +26,25 @@ function tool<S extends z.ZodType>(def: ToolDef<S>): ToolDef<S> {
 }
 
 const storeRef = z.string().describe('Store slug from list_stores, e.g. "acme-coffee"');
+const imageUrl = z
+  .url({ protocol: /^https?$/ })
+  .describe('Public image URL ending in .jpg, .jpeg, .png or .webp; the store downloads it and sets it as the main image');
+const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/).describe('Hex colour like "#1E3A8A"');
+const font = z
+  .enum(['modern', 'system', 'serif', 'mono'])
+  .describe('modern = Manrope (theme default), system = device UI font, serif = Georgia, mono = Fira Code');
+
+/** The store's design adapter, or a clear error on platforms whose theme the API can't change. */
+async function designOf(userId: string, store: string): Promise<DesignAdapter> {
+  const { adapter } = await stores.getAdapter(userId, store);
+  if (!adapter.design) {
+    throw new Error(
+      `Design changes aren't supported on ${adapter.platform} through the API. Use the theme editor in the ${adapter.platform} admin.`,
+    );
+  }
+  return adapter.design;
+}
+
 const price = z.string().regex(/^\d+(\.\d{1,2})?$/).describe('Price as a decimal string, e.g. "19.99"');
 
 const TOOLS = [
@@ -78,13 +97,16 @@ const TOOLS = [
       description: z.string().optional().describe('HTML or plain text'),
       status: z.enum(['active', 'draft']).optional(),
       stock: z.number().int().min(0).optional().describe('Units in stock; omit to not track stock'),
+      image_url: imageUrl.optional(),
     }),
     storeOf: (i) => i.store,
-    run: async ({ store, ...input }, ctx) => ({ product: await (await stores.getAdapter(ctx.userId, store)).adapter.createProduct(input) }),
+    run: async ({ store, image_url, ...input }, ctx) => ({
+      product: await (await stores.getAdapter(ctx.userId, store)).adapter.createProduct({ ...input, imageUrl: image_url }),
+    }),
   }),
   tool({
     name: 'update_product',
-    description: 'Change a product’s name, price, description, status or stock. Only the fields you pass change.',
+    description: 'Change a product’s name, price, description, status, stock or image. Only the fields you pass change.',
     schema: z.object({
       store: storeRef,
       product_id: z.string().describe('Product id from list_products'),
@@ -93,10 +115,11 @@ const TOOLS = [
       description: z.string().optional(),
       status: z.enum(['active', 'draft']).optional(),
       stock: z.number().int().min(0).optional(),
+      image_url: imageUrl.optional(),
     }),
     storeOf: (i) => i.store,
-    run: async ({ store, product_id, ...changes }, ctx) => ({
-      product: await (await stores.getAdapter(ctx.userId, store)).adapter.updateProduct(product_id, changes),
+    run: async ({ store, product_id, image_url, ...changes }, ctx) => ({
+      product: await (await stores.getAdapter(ctx.userId, store)).adapter.updateProduct(product_id, { ...changes, imageUrl: image_url }),
     }),
   }),
   tool({
@@ -149,6 +172,40 @@ const TOOLS = [
     schema: z.object({ store: storeRef, title: z.string().min(1), body: z.string().min(1) }),
     storeOf: (i) => i.store,
     run: async ({ store, ...page }, ctx) => ({ page: await (await stores.getAdapter(ctx.userId, store)).adapter.createPage(page) }),
+  }),
+  tool({
+    name: 'get_store_design',
+    description: 'Read the storefront look: site title, tagline, what the homepage shows, theme colours and fonts. WooCommerce only.',
+    schema: z.object({ store: storeRef }),
+    storeOf: (i) => i.store,
+    run: async ({ store }, ctx) => ({ design: await (await designOf(ctx.userId, store)).getDesign() }),
+  }),
+  tool({
+    name: 'update_store_design',
+    description:
+      'Change how the storefront looks: site title and tagline, homepage (the product shop or latest blog posts), ' +
+      'theme colours (background, text, accent for buttons and links) and fonts. Only the fields you pass change. ' +
+      'Pick colours with enough contrast between text and background. WooCommerce only.',
+    schema: z.object({
+      store: storeRef,
+      site_title: z.string().min(1).optional(),
+      tagline: z.string().optional(),
+      homepage: z.enum(['shop', 'latest_posts']).optional().describe('"shop" puts the product grid on the homepage'),
+      colors: z.object({ background: hexColor.optional(), text: hexColor.optional(), accent: hexColor.optional() }).optional(),
+      body_font: font.optional(),
+      heading_font: font.optional(),
+    }),
+    storeOf: (i) => i.store,
+    run: async ({ store, site_title, body_font, heading_font, ...rest }, ctx) => ({
+      design: await (await designOf(ctx.userId, store)).updateDesign({ ...rest, title: site_title, bodyFont: body_font, headingFont: heading_font }),
+    }),
+  }),
+  tool({
+    name: 'remove_sample_content',
+    description: 'Move the WordPress demo content ("Hello world!" post and "Sample Page") to the trash. WooCommerce only.',
+    schema: z.object({ store: storeRef }),
+    storeOf: (i) => i.store,
+    run: async ({ store }, ctx) => (await designOf(ctx.userId, store)).removeSampleContent(),
   }),
   tool({
     name: 'sales_summary',

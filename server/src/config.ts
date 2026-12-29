@@ -57,7 +57,9 @@ const configSchema = z.object({
 export type Config = z.infer<typeof configSchema>;
 
 function loadConfig(): Config {
-  const result = configSchema.safeParse(process.env);
+  // Treat `KEY=` (empty) in .env as unset, so the default applies instead of failing validation.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== ''));
+  const result = configSchema.safeParse(env);
   if (!result.success) {
     console.error('Invalid environment configuration:');
     console.error(z.prettifyError(result.error));

@@ -39,6 +39,8 @@ export interface NewProduct {
   description?: string;
   status?: 'active' | 'draft';
   stock?: number;
+  /** Public URL of an image; the store downloads it and sets it as the main product image. */
+  imageUrl?: string;
 }
 
 export interface ProductChanges {
@@ -47,6 +49,8 @@ export interface ProductChanges {
   description?: string;
   status?: 'active' | 'draft';
   stock?: number;
+  /** Replaces the main product image. */
+  imageUrl?: string;
 }
 
 export interface OrderQuery {
@@ -73,6 +77,35 @@ export interface StoreAdapter {
   getOrder(id: string): Promise<OrderSummary & Record<string, unknown>>;
   updateOrder(id: string, action: OrderAction): Promise<OrderSummary>;
   createPage(input: { title: string; body: string }): Promise<{ id: string; title: string; url: string | null }>;
+  /** Look and feel. Only on platforms whose theme can be changed through the API. */
+  design?: DesignAdapter;
+}
+
+export type FontChoice = 'modern' | 'system' | 'serif' | 'mono';
+
+export interface StoreDesign {
+  title: string;
+  tagline: string;
+  homepage: 'shop' | 'latest_posts' | 'page';
+  colors: { background?: string; text?: string; accent?: string };
+  bodyFont?: string;
+  headingFont?: string;
+}
+
+export interface DesignChanges {
+  title?: string;
+  tagline?: string;
+  homepage?: 'shop' | 'latest_posts';
+  colors?: { background?: string; text?: string; accent?: string };
+  bodyFont?: FontChoice;
+  headingFont?: FontChoice;
+}
+
+export interface DesignAdapter {
+  getDesign(): Promise<StoreDesign>;
+  updateDesign(changes: DesignChanges): Promise<StoreDesign>;
+  /** Move WordPress's demo post and page to the trash. */
+  removeSampleContent(): Promise<{ removed: string[] }>;
 }
 
 /** Turn "2026-12-17" into a full datetime; pass full datetimes through. */

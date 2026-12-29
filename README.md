@@ -25,7 +25,8 @@ The agent is Claude (`claude-opus-5-5`) running a tool-use loop. It works throug
 You need Docker and a Claude API key.
 
 ```bash
-ANTHROPIC_API_KEY=sk-ant-... docker compose up --build
+cp server/.env.example server/.env   # then set ANTHROPIC_API_KEY (and ANTHROPIC_MODEL if you want Sonnet or Haiku)
+docker compose up --build
 ```
 
 Open http://localhost:3000 and sign in as `admin@shopagent.local` with the password `admin12345678`. To change these, set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in `server/.env`.

@@ -964,6 +964,7 @@ export const MessageScalarFieldEnum = {
   role: 'role',
   content: 'content',
   toolCalls: 'toolCalls',
+  parts: 'parts',
   createdAt: 'createdAt'
 } as const
 

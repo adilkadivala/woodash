@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect } from "react"
 import { streamChat } from "@/lib/sse"
 import { ToolCallCard, type ToolCallState } from "./tool-call-card"
+import { ThinkingBlock } from "./thinking-block"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import {
@@ -17,6 +18,7 @@ import {
 } from "lucide-react"
 import ReactMarkdown from "react-markdown"
 import rehypeSanitize from "rehype-sanitize"
+import remarkGfm from "remark-gfm"
 import type { Conversation } from "@/types/api"
 import { toast } from "sonner"
 import { useQueryClient } from "@tanstack/react-query"
@@ -28,11 +30,29 @@ import {
   useMessages,
 } from "@/hooks/use-chat"
 
+/** One step of an assistant reply, shown in the order it happened. */
+type UIPart =
+  | { type: "thinking"; id: string; text: string; durationMs?: number; done: boolean }
+  | { type: "tool"; id: string }
+  | { type: "text"; text: string }
+
 interface ChatMessage {
   id: string
   role: "user" | "assistant"
   content: string
   toolCalls?: ToolCallState[]
+  parts?: UIPart[]
+}
+
+/** The status line under a streaming reply: what the agent is doing right now. */
+function currentActivity(msg: ChatMessage): string | null {
+  const last = msg.parts?.[msg.parts.length - 1]
+  const running = (msg.toolCalls ?? []).filter((t) => t.status === "running" || t.status === "preparing")
+  if (running.length) return running.length > 1 ? `Running ${running.length} steps in parallel…` : "Working…"
+  if (!last) return "Thinking…"
+  if (last.type === "thinking" && !last.done) return null
+  if (last.type === "text") return null
+  return "Thinking…"
 }
 
 const EXAMPLE_PROMPTS = [
@@ -67,7 +87,11 @@ export function ChatInterface({
   const { data: msgData } = useMessages(activeConvId)
   const [messages, setMessages] = useState<ChatMessage[]>([])
 
+  // While a reply streams, keep the local timeline; a refetch would wipe it.
+  const streamingRef = useRef(false)
+
   useEffect(() => {
+    if (streamingRef.current) return
     if (!msgData?.messages) {
       setMessages([])
       return
@@ -80,6 +104,7 @@ export function ChatInterface({
           role: m.role as "user" | "assistant",
           content: m.content || "",
           toolCalls: m.toolCalls ?? undefined,
+          parts: m.parts?.map((p) => (p.type === "thinking" ? { ...p, done: true } : p)),
         }))
     )
   }, [msgData, activeConvId])
@@ -154,8 +179,10 @@ export function ChatInterface({
       role: "assistant",
       content: "",
       toolCalls: [],
+      parts: [],
     }
 
+    streamingRef.current = true
     setMessages((prev) => [...prev, userMsg, assistantMsg])
     setIsStreaming(true)
 
@@ -171,54 +198,60 @@ export function ChatInterface({
     try {
       const generator = streamChat(convId, content, controller.signal)
 
+      const update = (fn: (m: ChatMessage) => ChatMessage) =>
+        setMessages((prev) => prev.map((m) => (m.id === assistantMsgId ? fn(m) : m)))
+
       for await (const event of generator) {
         if (event.type === "token") {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, content: m.content + event.data.text }
-                : m
-            )
-          )
+          const text = event.data.text
+          update((m) => {
+            const parts = [...(m.parts ?? [])]
+            const last = parts[parts.length - 1]
+            if (last?.type === "text") parts[parts.length - 1] = { ...last, text: last.text + text }
+            else parts.push({ type: "text", text })
+            return { ...m, content: m.content + text, parts }
+          })
+        } else if (event.type === "thinking_start") {
+          const id = event.data.id
+          update((m) => ({ ...m, parts: [...(m.parts ?? []), { type: "thinking", id, text: "", done: false }] }))
+        } else if (event.type === "thinking_delta") {
+          const { id, text } = event.data
+          update((m) => ({
+            ...m,
+            parts: (m.parts ?? []).map((p) => (p.type === "thinking" && p.id === id ? { ...p, text: p.text + text } : p)),
+          }))
+        } else if (event.type === "thinking_end") {
+          const { id, durationMs } = event.data
+          update((m) => ({
+            ...m,
+            parts: (m.parts ?? []).map((p) => (p.type === "thinking" && p.id === id ? { ...p, durationMs, done: true } : p)),
+          }))
         } else if (event.type === "tool_call") {
-          const newCall: ToolCallState = {
-            id: event.data.id,
-            name: event.data.name,
-            arguments: event.data.arguments,
-            status: "running",
-          }
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, toolCalls: [...(m.toolCalls || []), newCall] }
-                : m
-            )
-          )
+          const { id, name, arguments: args, status } = event.data
+          update((m) => {
+            const calls = m.toolCalls ?? []
+            const exists = calls.some((c) => c.id === id)
+            const toolCalls: ToolCallState[] = exists
+              ? calls.map((c) => (c.id === id ? { ...c, arguments: args || c.arguments, status: status ?? "running" } : c))
+              : [...calls, { id, name, arguments: args, status: status ?? "running" }]
+            const parts = exists ? m.parts : [...(m.parts ?? []), { type: "tool" as const, id }]
+            return { ...m, toolCalls, parts }
+          })
         } else if (event.type === "tool_result") {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? {
-                    ...m,
-                    toolCalls: (m.toolCalls || []).map((tc) =>
-                      tc.id === event.data.id
-                        ? {
-                            ...tc,
-                            status: event.data.ok === false ? "error" : "success",
-                            durationMs: event.data.durationMs,
-                            result: event.data.result,
-                          }
-                        : tc
-                    ),
-                  }
-                : m
-            )
-          )
+          const { id, ok, durationMs, result } = event.data
+          update((m) => ({
+            ...m,
+            toolCalls: (m.toolCalls ?? []).map((tc) =>
+              tc.id === id ? { ...tc, status: ok === false ? "error" : "success", durationMs, result } : tc
+            ),
+          }))
         } else if (event.type === "error") {
           const note = `**Error:** ${event.data.message || "Agent error"}`
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantMsgId ? { ...m, content: m.content ? `${m.content}\n\n${note}` : note } : m))
-          )
+          update((m) => ({
+            ...m,
+            content: m.content ? `${m.content}\n\n${note}` : note,
+            parts: [...(m.parts ?? []), { type: "text", text: note }],
+          }))
         } else if (event.type === "done") {
           break
         }
@@ -229,7 +262,9 @@ export function ChatInterface({
       }
     } finally {
       setIsStreaming(false)
+      streamingRef.current = false
       abortControllerRef.current = null
+      void queryClient.invalidateQueries({ queryKey: ["messages", convId] })
       // The agent may have created or changed stores.
       void queryClient.invalidateQueries({ queryKey: ["stores"] })
       void queryClient.invalidateQueries({ queryKey: ["activity"] })
@@ -343,7 +378,7 @@ export function ChatInterface({
                 key={msg.id}
                 className={cn(
                   "flex gap-3 text-xs leading-relaxed max-w-3xl",
-                  msg.role === "user" ? "ml-auto justify-end" : "mr-auto"
+                  msg.role === "user" ? "ml-auto justify-end" : "mr-auto w-full"
                 )}
               >
                 {msg.role === "assistant" && (
@@ -354,28 +389,51 @@ export function ChatInterface({
 
                 <div
                   className={cn(
-                    "rounded-xl p-3.5 space-y-2",
+                    "rounded-xl p-3.5 space-y-2 min-w-0",
                     msg.role === "user"
                       ? "bg-primary text-primary-foreground font-medium rounded-tr-none"
-                      : "bg-muted/40 border text-foreground rounded-tl-none"
+                      : "bg-muted/40 border text-foreground rounded-tl-none w-full max-w-2xl"
                   )}
                 >
-                  {/* Tool call cards */}
-                  {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="space-y-1 mb-2">
-                      {msg.toolCalls.map((tc) => (
-                        <ToolCallCard key={tc.id} call={tc} />
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Message content */}
-                  {msg.role === "assistant" ? (
-                    <div className="prose prose-xs dark:prose-invert max-w-none text-xs">
-                      <ReactMarkdown rehypePlugins={[rehypeSanitize]}>
-                        {msg.content || (isStreaming ? (msg.toolCalls?.length ? "Working…" : "Thinking…") : "_No reply._")}
-                      </ReactMarkdown>
-                    </div>
+                  {msg.role === "assistant" && msg.parts && msg.parts.length > 0 ? (
+                    <>
+                      {msg.parts.map((part, i) => {
+                        if (part.type === "thinking") {
+                          return <ThinkingBlock key={part.id} text={part.text} durationMs={part.durationMs} done={part.done} />
+                        }
+                        if (part.type === "tool") {
+                          const call = msg.toolCalls?.find((c) => c.id === part.id)
+                          return call ? <ToolCallCard key={part.id} call={call} /> : null
+                        }
+                        return (
+                          <div key={`text-${i}`} className="prose prose-sm dark:prose-invert max-w-none text-xs prose-table:text-xs prose-th:px-2 prose-td:px-2 prose-table:my-2 overflow-x-auto">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]}>{part.text}</ReactMarkdown>
+                          </div>
+                        )
+                      })}
+                      {isStreaming && msg.id === messages[messages.length - 1]?.id && currentActivity(msg) && (
+                        <p className="flex items-center gap-1.5 text-muted-foreground animate-pulse">
+                          <span className="size-1.5 rounded-full bg-primary" />
+                          {currentActivity(msg)}
+                        </p>
+                      )}
+                    </>
+                  ) : msg.role === "assistant" ? (
+                    <>
+                      {/* Older replies saved before step timelines: tool cards, then text */}
+                      {msg.toolCalls && msg.toolCalls.length > 0 && (
+                        <div className="space-y-1 mb-2">
+                          {msg.toolCalls.map((tc) => (
+                            <ToolCallCard key={tc.id} call={tc} />
+                          ))}
+                        </div>
+                      )}
+                      <div className="prose prose-sm dark:prose-invert max-w-none text-xs prose-table:text-xs prose-th:px-2 prose-td:px-2 prose-table:my-2 overflow-x-auto">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]}>
+                          {msg.content || (isStreaming ? "Thinking…" : "_No reply._")}
+                        </ReactMarkdown>
+                      </div>
+                    </>
                   ) : (
                     <p className="whitespace-pre-wrap">{msg.content}</p>
                   )}

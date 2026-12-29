@@ -1,5 +1,5 @@
 # Shop Agent: one command runs the database, the agent API and the dashboard.
-#   ANTHROPIC_API_KEY=sk-ant-... docker compose up --build
+#   Put ANTHROPIC_API_KEY (and optionally ANTHROPIC_MODEL) in server/.env, then: docker compose up --build
 # Then open http://localhost:3000 and sign in with admin@shopagent.local / admin12345678.
 
 services:
@@ -40,7 +40,6 @@ services:
       NODE_ENV: development
       DATABASE_URL: postgresql://shopagent:shopagent@postgres:5432/shopagent
       CORS_ORIGIN: http://localhost:3000
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       # Created shops publish a port on the host; the server reaches them through the host gateway.
       SHOP_API_HOST: host.docker.internal
       SHOP_PUBLIC_HOST: localhost
