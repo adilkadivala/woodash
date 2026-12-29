@@ -9,7 +9,19 @@ import {
   type ProductSummary,
   type ShopInfo,
   type StoreAdapter,
+  type DesignAdapter,
+  type DesignChanges,
+  type FontChoice,
+  type StoreDesign,
 } from './types.js';
+
+/** Font stacks; "modern" and "mono" are the fonts bundled with the Twenty Twenty-Five theme. */
+const FONT_STACKS: Record<FontChoice, string> = {
+  modern: 'var(--wp--preset--font-family--manrope)',
+  system: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+  serif: 'Georgia, "Times New Roman", serif',
+  mono: 'var(--wp--preset--font-family--fira-code)',
+};
 
 export interface WooCredentials {
   /** WordPress username */
@@ -33,6 +45,11 @@ const ACTION_TO_STATUS: Record<OrderAction, string> = {
  */
 export class WooCommerceAdapter implements StoreAdapter {
   readonly platform = 'woocommerce' as const;
+  readonly design: DesignAdapter = {
+    getDesign: () => this.getDesign(),
+    updateDesign: (c) => this.updateDesign(c),
+    removeSampleContent: () => this.removeSampleContent(),
+  };
   private readonly apiBase: string;
   private readonly publicHost: string | null;
 
@@ -142,6 +159,104 @@ export class WooCommerceAdapter implements StoreAdapter {
       body: JSON.stringify({ status: ACTION_TO_STATUS[action] }),
     });
     return toOrder(row);
+  }
+
+  // ─────────────── Design (block theme global styles + site settings) ───────────────
+
+  /** The theme's user-editable global styles record: where site-wide colours and fonts live. */
+  private async globalStylesId(): Promise<string> {
+    const [theme] = await this.call('/wp/v2/themes?status=active');
+    const href: string | undefined = theme?._links?.['wp:user-global-styles']?.[0]?.href;
+    const id = href?.match(/global-styles\/(\d+)/)?.[1];
+    if (!id) throw new Error(`The active theme (${theme?.stylesheet ?? 'unknown'}) has no global styles; use a block theme.`);
+    return id;
+  }
+
+  private async getDesign(): Promise<StoreDesign> {
+    const [settings, styles] = await Promise.all([
+      this.call('/wp/v2/settings'),
+      this.globalStylesId().then((id) => this.call(`/wp/v2/global-styles/${id}`)),
+    ]);
+    let homepage: StoreDesign['homepage'] = 'latest_posts';
+    if (settings.show_on_front === 'page') {
+      const [shop] = await this.call('/wp/v2/pages?slug=shop&_fields=id');
+      homepage = shop && settings.page_on_front === shop.id ? 'shop' : 'page';
+    }
+    const palette: { slug: string; color: string }[] = styles.settings?.color?.palette?.theme ?? [];
+    const color = (slug: string) => palette.find((p) => p.slug === slug)?.color;
+    return {
+      title: settings.title,
+      tagline: settings.description,
+      homepage,
+      colors: { background: color('base'), text: color('contrast'), accent: color('accent-3') },
+      bodyFont: styles.styles?.typography?.fontFamily,
+      headingFont: styles.styles?.elements?.heading?.typography?.fontFamily,
+    };
+  }
+
+  private async updateDesign(changes: DesignChanges): Promise<StoreDesign> {
+    const settings: Record<string, unknown> = {};
+    if (changes.title !== undefined) settings.title = changes.title;
+    if (changes.tagline !== undefined) settings.description = changes.tagline;
+    if (changes.homepage === 'latest_posts') settings.show_on_front = 'posts';
+    if (changes.homepage === 'shop') {
+      const [shop] = await this.call('/wp/v2/pages?slug=shop&_fields=id');
+      if (!shop) throw new Error('This store has no Shop page.');
+      Object.assign(settings, { show_on_front: 'page', page_on_front: shop.id });
+    }
+    if (Object.keys(settings).length) await this.call('/wp/v2/settings', { method: 'POST', body: JSON.stringify(settings) });
+
+    const { colors, bodyFont, headingFont } = changes;
+    if (colors || bodyFont || headingFont) {
+      const id = await this.globalStylesId();
+      const current = await this.call(`/wp/v2/global-styles/${id}`);
+      const next = { settings: current.settings ?? {}, styles: current.styles ?? {} };
+
+      if (colors) {
+        // Re-colour the theme palette so every block that uses it follows.
+        const [theme] = await this.call('/wp/v2/themes?status=active');
+        const base = await this.call(`/wp/v2/global-styles/themes/${theme.stylesheet}`);
+        const existing: { slug: string; name: string; color: string }[] =
+          next.settings.color?.palette?.theme ?? base.settings?.color?.palette?.theme ?? [];
+        const overrides: Record<string, string | undefined> = {
+          base: colors.background,
+          contrast: colors.text,
+          'accent-3': colors.accent,
+        };
+        const palette = existing.map((p) => (overrides[p.slug] ? { ...p, color: overrides[p.slug]! } : p));
+        next.settings = { ...next.settings, color: { ...next.settings.color, palette: { theme: palette } } };
+        if (colors.accent) {
+          // Buttons and links use the accent colour.
+          const bg = colors.background ?? palette.find((p) => p.slug === 'base')?.color ?? '#ffffff';
+          next.styles.elements = {
+            ...next.styles.elements,
+            button: { ...next.styles.elements?.button, color: { background: colors.accent, text: bg } },
+            link: { ...next.styles.elements?.link, color: { text: colors.accent } },
+          };
+        }
+      }
+      if (bodyFont) next.styles.typography = { ...next.styles.typography, fontFamily: FONT_STACKS[bodyFont] };
+      if (headingFont) {
+        next.styles.elements = {
+          ...next.styles.elements,
+          heading: { ...next.styles.elements?.heading, typography: { ...next.styles.elements?.heading?.typography, fontFamily: FONT_STACKS[headingFont] } },
+        };
+      }
+      await this.call(`/wp/v2/global-styles/${id}`, { method: 'POST', body: JSON.stringify(next) });
+    }
+    return this.getDesign();
+  }
+
+  private async removeSampleContent(): Promise<{ removed: string[] }> {
+    const removed: string[] = [];
+    for (const [type, slug] of [['posts', 'hello-world'], ['pages', 'sample-page']] as const) {
+      const [item] = await this.call(`/wp/v2/${type}?slug=${slug}&_fields=id`);
+      if (!item) continue;
+      // Trash, not delete: it can be restored in wp-admin.
+      await this.call(`/wp/v2/${type}/${item.id}`, { method: 'DELETE' });
+      removed.push(slug);
+    }
+    return { removed };
   }
 
   async createPage({ title, body }: { title: string; body: string }) {

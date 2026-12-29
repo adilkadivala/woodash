@@ -28,13 +28,16 @@ const TOOL_LABELS: Record<string, string> = {
   update_order: "Updating order",
   create_page: "Publishing page",
   sales_summary: "Summarising sales",
+  get_store_design: "Reading store design",
+  update_store_design: "Updating store design",
+  remove_sample_content: "Removing sample content",
 }
 
 function argSummary(args?: string): string {
   if (!args) return ""
   try {
     const a = JSON.parse(args) as Record<string, unknown>
-    const pick = a.name ?? a.title ?? a.status ?? a.order_id ?? a.product_id ?? a.search
+    const pick = a.name ?? a.title ?? a.site_title ?? a.homepage ?? a.status ?? a.order_id ?? a.product_id ?? a.search
     return typeof pick === "string" || typeof pick === "number" ? String(pick) : ""
   } catch {
     return ""
