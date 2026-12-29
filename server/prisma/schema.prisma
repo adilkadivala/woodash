@@ -84,6 +84,8 @@ model Message {
   role           String // 'user' | 'assistant'
   content        String?
   toolCalls      Json?    @map("tool_calls")
+  /// Ordered steps of an assistant reply (thinking, tool calls, text) for the chat timeline.
+  parts          Json?
   createdAt      DateTime @default(now()) @map("created_at")
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)

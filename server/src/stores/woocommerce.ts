@@ -91,6 +91,7 @@ export class WooCommerceAdapter implements StoreAdapter {
         description: input.description ?? '',
         status: input.status === 'draft' ? 'draft' : 'publish',
         ...(input.stock !== undefined ? { manage_stock: true, stock_quantity: input.stock } : {}),
+        ...(input.imageUrl ? { images: [{ src: input.imageUrl, alt: input.name }] } : {}),
       }),
     });
     return toProduct(row);
@@ -103,6 +104,7 @@ export class WooCommerceAdapter implements StoreAdapter {
     if (changes.description !== undefined) body.description = changes.description;
     if (changes.status !== undefined) body.status = changes.status === 'draft' ? 'draft' : 'publish';
     if (changes.stock !== undefined) Object.assign(body, { manage_stock: true, stock_quantity: changes.stock });
+    if (changes.imageUrl !== undefined) body.images = [{ src: changes.imageUrl }];
     const row = await this.call(`/wc/v3/products/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) });
     return toProduct(row);
   }

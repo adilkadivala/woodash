@@ -7,6 +7,9 @@ import { claudeTools, runTool } from './tools.js';
 
 const client = new Anthropic();
 
+/** Server-side refusal fallback exists for Fable, Mythos, Opus 5/5.5 and Sonnet 5.5, not for Haiku. */
+const SUPPORTS_FALLBACK = /^claude-(fable|mythos|opus-5|sonnet-5-5)/.test(config.ANTHROPIC_MODEL);
+
 const MAX_TURNS = 25;
 
 const SYSTEM_PROMPT = `You are Shop Agent, an operator for online stores on Shopify and WooCommerce.
@@ -18,6 +21,8 @@ How to work:
 - For a request that needs several steps ("set up a coffee shop with 5 products and an About page"), do all the steps,
   then report what you did with links.
 - Prices are strings like "12.50" in the store's currency.
+- Give every new product an image_url. Use an image URL the user gave you. Without one, use a labelled placeholder:
+  https://placehold.co/800x800.png?text=<product name, URL-encoded> . You cannot search the web for photos.
 - Delete products or cancel orders only when the user clearly asked for that item. If the request is ambiguous, ask first.
 - Shopify stores cannot be created by API. If the user wants a new Shopify store, tell them to create a free development
   store in the Shopify Dev Dashboard and connect it on the Stores page with an Admin API access token.
@@ -28,7 +33,10 @@ How to work:
 
 export type ChatEvent =
   | { type: 'token'; data: { text: string } }
-  | { type: 'tool_call'; data: { id: string; name: string; arguments: string } }
+  | { type: 'thinking_start'; data: { id: string } }
+  | { type: 'thinking_delta'; data: { id: string; text: string } }
+  | { type: 'thinking_end'; data: { id: string; durationMs: number } }
+  | { type: 'tool_call'; data: { id: string; name: string; arguments: string; status: 'preparing' | 'running' } }
   | { type: 'tool_result'; data: { id: string; name: string; ok: boolean; durationMs: number; result: string } }
   | { type: 'error'; data: { message: string } }
   | { type: 'done'; data: Record<string, never> };
@@ -43,6 +51,12 @@ interface DisplayToolCall {
   durationMs: number;
   result: string;
 }
+
+/** One step of the reply, in the order it happened. Saved so a reloaded chat shows the same timeline. */
+type DisplayPart =
+  | { type: 'thinking'; id: string; text: string; durationMs: number }
+  | { type: 'tool'; id: string }
+  | { type: 'text'; text: string };
 
 function send(res: Response, event: ChatEvent) {
   if (event.type === 'error') lastError.set(res, event.data.message);
@@ -67,36 +81,88 @@ export async function runAgentTurn(userId: string, conversationId: string, userT
     prisma.conversation.update({ where: { id: conversationId }, data: { history: history as unknown as object } });
 
   const toolCalls: DisplayToolCall[] = [];
-  let finalText = '';
+  const parts: DisplayPart[] = [];
   let errorText = '';
   let aborted = false;
   res.on('close', () => {
     aborted = !res.writableFinished;
   });
 
+  const appendText = (text: string) => {
+    const last = parts[parts.length - 1];
+    if (last?.type === 'text') last.text += text;
+    else parts.push({ type: 'text', text });
+    send(res, { type: 'token', data: { text } });
+  };
+
   try {
     for (let turn = 0; turn < MAX_TURNS && !aborted; turn++) {
-      const response = await client.beta.messages.create({
+      // Stream so the browser sees thinking, tool calls and text as they happen.
+      const stream = client.beta.messages.stream({
         model: config.ANTHROPIC_MODEL,
-        max_tokens: 16000,
+        max_tokens: 64000,
         system: SYSTEM_PROMPT,
         tools: claudeTools,
         messages: history,
+        thinking: { type: 'adaptive', display: 'summarized' },
         output_config: { effort: config.AGENT_EFFORT },
         cache_control: { type: 'ephemeral' },
-        // Opus 5.5 can decline some requests; let the API retry them on a fallback model.
-        betas: ['server-side-fallback-2026-07-01'],
-        fallbacks: 'default',
+        // Models that can decline a request get retried on a fallback model by the API.
+        ...(SUPPORTS_FALLBACK ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const } : {}),
       });
+
+      const thinkingStarted = new Map<number, number>();
+      for await (const event of stream) {
+        if (aborted) {
+          stream.abort();
+          break;
+        }
+        if (event.type === 'content_block_start') {
+          const block = event.content_block;
+          if (block.type === 'thinking') {
+            const id = `${turn}:${event.index}`;
+            thinkingStarted.set(event.index, Date.now());
+            parts.push({ type: 'thinking', id, text: '', durationMs: 0 });
+            send(res, { type: 'thinking_start', data: { id } });
+          } else if (block.type === 'tool_use') {
+            send(res, { type: 'tool_call', data: { id: block.id, name: block.name, arguments: '', status: 'preparing' } });
+          } else if (block.type === 'text' && parts[parts.length - 1]?.type === 'text') {
+            appendText('\n\n');
+          }
+        } else if (event.type === 'content_block_delta') {
+          if (event.delta.type === 'text_delta') {
+            appendText(event.delta.text);
+          } else if (event.delta.type === 'thinking_delta') {
+            const id = `${turn}:${event.index}`;
+            const part = parts.find((p) => p.type === 'thinking' && p.id === id);
+            if (part?.type === 'thinking') part.text += event.delta.thinking;
+            send(res, { type: 'thinking_delta', data: { id, text: event.delta.thinking } });
+          }
+        } else if (event.type === 'content_block_stop' && thinkingStarted.has(event.index)) {
+          const id = `${turn}:${event.index}`;
+          const durationMs = Date.now() - thinkingStarted.get(event.index)!;
+          const part = parts.find((p) => p.type === 'thinking' && p.id === id);
+          if (part?.type === 'thinking') part.durationMs = durationMs;
+          send(res, { type: 'thinking_end', data: { id, durationMs } });
+        }
+      }
+      if (aborted) break;
+      const response = await stream.finalMessage();
 
       // Keep every block (thinking, fallback, tool_use) so the next request replays history unchanged.
       history.push({ role: 'assistant', content: response.content as Anthropic.Beta.BetaContentBlockParam[] });
 
-      for (const block of response.content) {
-        if (block.type === 'text' && block.text) {
-          const text = finalText ? `\n\n${block.text}` : block.text;
-          finalText += text;
-          send(res, { type: 'token', data: { text } });
+      const calls = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
+
+      // Run tools only on a tool_use stop. Any other stop (refusal, max_tokens, or a call left over from a
+      // model that declined before a fallback) can carry a cut-off call: answer it as not run so history stays valid.
+      if (calls.length && response.stop_reason !== 'tool_use' && response.stop_reason !== 'pause_turn') {
+        history.push({
+          role: 'user',
+          content: calls.map((c) => ({ type: 'tool_result' as const, tool_use_id: c.id, content: 'Not run.', is_error: true })),
+        });
+        for (const c of calls) {
+          send(res, { type: 'tool_result', data: { id: c.id, name: c.name, ok: false, durationMs: 0, result: '"Not run."' } });
         }
       }
 
@@ -109,15 +175,14 @@ export async function runAgentTurn(userId: string, conversationId: string, userT
         break;
       }
       if (response.stop_reason === 'pause_turn') continue;
-
-      const calls = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
-      if (calls.length === 0) break;
+      if (response.stop_reason !== 'tool_use' || calls.length === 0) break;
 
       // Run this turn's calls in parallel; send all results back in one user message.
       const results = await Promise.all(
         calls.map(async (call) => {
           const args = JSON.stringify(call.input ?? {});
-          send(res, { type: 'tool_call', data: { id: call.id, name: call.name, arguments: args } });
+          parts.push({ type: 'tool', id: call.id });
+          send(res, { type: 'tool_call', data: { id: call.id, name: call.name, arguments: args, status: 'running' } });
           const started = Date.now();
           const outcome = await runTool(call.name, call.input, { userId });
           const durationMs = Date.now() - started;
@@ -153,12 +218,15 @@ export async function runAgentTurn(userId: string, conversationId: string, userT
   } finally {
     await save().catch(() => undefined);
     errorText = lastError.get(res) ?? '';
+    if (errorText) parts.push({ type: 'text', text: `**Error:** ${errorText}` });
+    const finalText = parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n\n');
     await prisma.message.create({
       data: {
         conversationId,
         role: 'assistant',
-        content: [finalText, errorText && `**Error:** ${errorText}`].filter(Boolean).join('\n\n') || null,
+        content: finalText || null,
         toolCalls: toolCalls.length ? (toolCalls as unknown as object) : undefined,
+        parts: parts.length ? (parts as unknown as object) : undefined,
       },
     });
     send(res, { type: 'done', data: {} });

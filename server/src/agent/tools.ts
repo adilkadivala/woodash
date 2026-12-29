@@ -26,6 +26,9 @@ function tool<S extends z.ZodType>(def: ToolDef<S>): ToolDef<S> {
 }
 
 const storeRef = z.string().describe('Store slug from list_stores, e.g. "acme-coffee"');
+const imageUrl = z
+  .url({ protocol: /^https?$/ })
+  .describe('Public image URL ending in .jpg, .jpeg, .png or .webp; the store downloads it and sets it as the main image');
 const price = z.string().regex(/^\d+(\.\d{1,2})?$/).describe('Price as a decimal string, e.g. "19.99"');
 
 const TOOLS = [
@@ -78,13 +81,16 @@ const TOOLS = [
       description: z.string().optional().describe('HTML or plain text'),
       status: z.enum(['active', 'draft']).optional(),
       stock: z.number().int().min(0).optional().describe('Units in stock; omit to not track stock'),
+      image_url: imageUrl.optional(),
     }),
     storeOf: (i) => i.store,
-    run: async ({ store, ...input }, ctx) => ({ product: await (await stores.getAdapter(ctx.userId, store)).adapter.createProduct(input) }),
+    run: async ({ store, image_url, ...input }, ctx) => ({
+      product: await (await stores.getAdapter(ctx.userId, store)).adapter.createProduct({ ...input, imageUrl: image_url }),
+    }),
   }),
   tool({
     name: 'update_product',
-    description: 'Change a product’s name, price, description, status or stock. Only the fields you pass change.',
+    description: 'Change a product’s name, price, description, status, stock or image. Only the fields you pass change.',
     schema: z.object({
       store: storeRef,
       product_id: z.string().describe('Product id from list_products'),
@@ -93,10 +99,11 @@ const TOOLS = [
       description: z.string().optional(),
       status: z.enum(['active', 'draft']).optional(),
       stock: z.number().int().min(0).optional(),
+      image_url: imageUrl.optional(),
     }),
     storeOf: (i) => i.store,
-    run: async ({ store, product_id, ...changes }, ctx) => ({
-      product: await (await stores.getAdapter(ctx.userId, store)).adapter.updateProduct(product_id, changes),
+    run: async ({ store, product_id, image_url, ...changes }, ctx) => ({
+      product: await (await stores.getAdapter(ctx.userId, store)).adapter.updateProduct(product_id, { ...changes, imageUrl: image_url }),
     }),
   }),
   tool({

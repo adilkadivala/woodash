@@ -39,6 +39,8 @@ export interface NewProduct {
   description?: string;
   status?: 'active' | 'draft';
   stock?: number;
+  /** Public URL of an image; the store downloads it and sets it as the main product image. */
+  imageUrl?: string;
 }
 
 export interface ProductChanges {
@@ -47,6 +49,8 @@ export interface ProductChanges {
   description?: string;
   status?: 'active' | 'draft';
   stock?: number;
+  /** Replaces the main product image. */
+  imageUrl?: string;
 }
 
 export interface OrderQuery {

@@ -99,13 +99,14 @@ export class ShopifyAdapter implements StoreAdapter {
 
   async createProduct(input: NewProduct): Promise<ProductSummary> {
     const { productCreate } = await this.gql(
-      `mutation($p: ProductCreateInput!) { productCreate(product: $p) { product { ${PRODUCT_FIELDS} } userErrors { field message } } }`,
+      `mutation($p: ProductCreateInput!, $m: [CreateMediaInput!]) { productCreate(product: $p, media: $m) { product { ${PRODUCT_FIELDS} } userErrors { field message } } }`,
       {
         p: {
           title: input.name,
           descriptionHtml: input.description ?? '',
           status: input.status === 'draft' ? 'DRAFT' : 'ACTIVE',
         },
+        m: input.imageUrl ? [{ originalSource: input.imageUrl, mediaContentType: 'IMAGE', alt: input.name }] : [],
       },
     );
     this.check(productCreate, 'productCreate');
@@ -122,10 +123,11 @@ export class ShopifyAdapter implements StoreAdapter {
     if (changes.name !== undefined) p.title = changes.name;
     if (changes.description !== undefined) p.descriptionHtml = changes.description;
     if (changes.status !== undefined) p.status = changes.status === 'draft' ? 'DRAFT' : 'ACTIVE';
-    if (Object.keys(p).length > 1) {
+    const media = changes.imageUrl ? [{ originalSource: changes.imageUrl, mediaContentType: 'IMAGE' }] : [];
+    if (Object.keys(p).length > 1 || media.length) {
       const { productUpdate } = await this.gql(
-        `mutation($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } userErrors { field message } } }`,
-        { p },
+        `mutation($p: ProductUpdateInput!, $m: [CreateMediaInput!]) { productUpdate(product: $p, media: $m) { product { id } userErrors { field message } } }`,
+        { p, m: media },
       );
       this.check(productUpdate, 'productUpdate');
     }

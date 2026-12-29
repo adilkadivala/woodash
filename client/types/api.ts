@@ -54,12 +54,22 @@ export interface Message {
   role: "user" | "assistant"
   content: string | null
   toolCalls?: SavedToolCall[] | null
+  parts?: SavedPart[] | null
   createdAt: string
 }
 
+/** One step of an assistant reply, in order. */
+export type SavedPart =
+  | { type: "thinking"; id: string; text: string; durationMs: number }
+  | { type: "tool"; id: string }
+  | { type: "text"; text: string }
+
 export type ChatEvent =
   | { type: "token"; data: { text: string } }
-  | { type: "tool_call"; data: { id: string; name: string; arguments?: string } }
+  | { type: "thinking_start"; data: { id: string } }
+  | { type: "thinking_delta"; data: { id: string; text: string } }
+  | { type: "thinking_end"; data: { id: string; durationMs: number } }
+  | { type: "tool_call"; data: { id: string; name: string; arguments?: string; status?: "preparing" | "running" } }
   | { type: "tool_result"; data: { id: string; name?: string; ok?: boolean; durationMs?: number; result?: string } }
   | { type: "error"; data: { code?: string; message: string } }
   | { type: "done"; data: Record<string, never> }
